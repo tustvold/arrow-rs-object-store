@@ -248,8 +248,14 @@ fn close_handle(handle: std::os::windows::io::RawHandle) -> std::result::Result<
 /// reflink support, such as Btrfs and XFS, to share the underlying storage instead of
 /// duplicating the data.
 ///
-/// [`LocalFileSystem::rename_opts`] with [`RenameTargetMode::Create`] is implemented as a copy
-/// followed by a delete, and therefore has the same characteristics.
+/// # Rename
+///
+/// [`LocalFileSystem::rename_opts`] does not copy the file contents, and therefore cannot rename
+/// across filesystem boundaries.
+///
+/// [`RenameTargetMode::Create`] is implemented by hard linking the source to the destination, and
+/// then deleting the source. It therefore requires a filesystem with hard link support, and is not
+/// atomic: if interrupted, the object may exist at both paths.
 ///
 #[derive(Clone, Debug)]
 pub struct LocalFileSystem {
@@ -677,61 +683,47 @@ impl ObjectStore for LocalFileSystem {
     async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
         let RenameOptions {
             target_mode,
-            extensions,
+            extensions: _,
         } = options;
 
-        match target_mode {
-            // optimized implementation
-            RenameTargetMode::Overwrite => {
-                let from = self.path_to_filesystem(from)?;
-                let to = self.path_to_filesystem(to)?;
-                let fsync = self.fsync;
-                maybe_spawn_blocking(move || {
-                    loop {
-                        // Unlike multipart `complete`, there is no freshly written file to
-                        // `sync_all` here: `from` is an existing, already-durable object and a
-                        // rename only mutates directory entries. `rename` bundles in the fsync of
-                        // both affected directories (destination, and source if it differs).
-                        match rename(&from, &to, fsync) {
-                            Ok(_) => return Ok(()),
-                            Err(source) => match source.kind() {
-                                ErrorKind::NotFound => match from.exists() {
-                                    true => create_parent_dirs(&to, source, fsync)?,
-                                    false => {
-                                        return Err(Error::NotFound { path: from, source }.into());
-                                    }
-                                },
-                                _ => {
-                                    return Err(Error::UnableToCopyFile { from, to, source }.into());
-                                }
-                            },
+        let from = self.path_to_filesystem(from)?;
+        let to = self.path_to_filesystem(to)?;
+        let fsync = self.fsync;
+        maybe_spawn_blocking(move || {
+            loop {
+                // Unlike multipart `complete`, there is no freshly written file to
+                // `sync_all` here: `from` is an existing, already-durable object and a
+                // rename only mutates directory entries. `rename` bundles in the fsync of
+                // both affected directories (destination, and source if it differs).
+                let ret = match target_mode {
+                    RenameTargetMode::Overwrite => rename(&from, &to, fsync),
+                    RenameTargetMode::Create => rename_if_not_exists(&from, &to, fsync),
+                };
+
+                match ret {
+                    Ok(_) => return Ok(()),
+                    Err(source) => match source.kind() {
+                        ErrorKind::NotFound => match from.exists() {
+                            true => create_parent_dirs(&to, source, fsync)?,
+                            false => {
+                                return Err(Error::NotFound { path: from, source }.into());
+                            }
+                        },
+                        ErrorKind::AlreadyExists if target_mode == RenameTargetMode::Create => {
+                            return Err(Error::AlreadyExists {
+                                path: to.to_string_lossy().to_string(),
+                                source,
+                            }
+                            .into());
                         }
-                    }
-                })
-                .await
-            }
-            // fall-back to copy & delete
-            RenameTargetMode::Create => {
-                self.copy_opts(
-                    from,
-                    to,
-                    CopyOptions {
-                        mode: CopyMode::Create,
-                        extensions,
+                        _ => {
+                            return Err(Error::UnableToCopyFile { from, to, source }.into());
+                        }
                     },
-                )
-                .await?;
-                let config = Arc::clone(&self.config);
-                let automatic_cleanup = self.automatic_cleanup;
-                let fsync = self.fsync;
-                let from = from.clone();
-                maybe_spawn_blocking(move || {
-                    Self::delete_location(config, automatic_cleanup, &from, fsync)
-                })
-                .await?;
-                Ok(())
+                }
             }
-        }
+        })
+        .await
     }
 }
 
@@ -919,6 +911,30 @@ fn create_parent_dirs(path: &std::path::Path, source: io::Error, fsync: bool) ->
 /// post-rename fsync can never be forgotten at an individual call site.
 fn rename(from: &std::path::Path, to: &std::path::Path, fsync: bool) -> io::Result<()> {
     std::fs::rename(from, to)?;
+    if fsync {
+        fsync_parent_dir(to)?;
+        // A cross-directory move also removes an entry from the source directory.
+        if from.parent() != to.parent() {
+            fsync_parent_dir(from)?;
+        }
+    }
+    Ok(())
+}
+
+/// Renames `from` to `to`, then — when `fsync` is enabled — fsyncs the destination's parent
+/// directory (and the source's too, if it differs) so the moved directory entries are durable.
+///
+/// Note: this is not guaranteed to be atomic
+///
+/// The directory fsync is bundled in deliberately: every durable rename goes through here, so the
+/// post-rename fsync can never be forgotten at an individual call site.
+fn rename_if_not_exists(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    fsync: bool,
+) -> io::Result<()> {
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)?;
     if fsync {
         fsync_parent_dir(to)?;
         // A cross-directory move also removes an entry from the source directory.
@@ -1707,7 +1723,7 @@ mod tests {
 
         match result {
             Err(crate::Error::Generic { source, .. }) => {
-                assert!(source.to_string().contains("Unable to sync data to disk"));
+                assert!(source.to_string().contains("Permission denied"), "{source}");
             }
             _ => panic!("expected source parent fsync to fail"),
         }
