@@ -253,9 +253,11 @@ fn close_handle(handle: std::os::windows::io::RawHandle) -> std::result::Result<
 /// [`LocalFileSystem::rename_opts`] does not copy the file contents, and therefore cannot rename
 /// across filesystem boundaries.
 ///
-/// [`RenameTargetMode::Create`] is implemented by hard linking the source to the destination, and
-/// then deleting the source. It therefore requires a filesystem with hard link support, and is not
-/// atomic: if interrupted, the object may exist at both paths.
+/// On Linux, [`RenameTargetMode::Create`] is a single atomic operation where the kernel and
+/// filesystem support `RENAME_NOREPLACE`. Otherwise, and on other platforms, it is implemented by
+/// hard linking the source to the destination, and then deleting the source. This requires a
+/// filesystem with hard link support, and is not atomic: if interrupted, the object may exist at
+/// both paths.
 ///
 #[derive(Clone, Debug)]
 pub struct LocalFileSystem {
@@ -921,20 +923,24 @@ fn rename(from: &std::path::Path, to: &std::path::Path, fsync: bool) -> io::Resu
     Ok(())
 }
 
-/// Renames `from` to `to`, then — when `fsync` is enabled — fsyncs the destination's parent
-/// directory (and the source's too, if it differs) so the moved directory entries are durable.
+/// Like [`rename`], but returns an [`ErrorKind::AlreadyExists`] error if `to` already exists.
 ///
-/// Note: this is not guaranteed to be atomic
-///
-/// The directory fsync is bundled in deliberately: every durable rename goes through here, so the
-/// post-rename fsync can never be forgotten at an individual call site.
+/// This is atomic if [`try_renameat2_noreplace`] is supported. Otherwise it falls back to hard
+/// linking `to` and then deleting `from`, which if interrupted may leave the file at both paths.
 fn rename_if_not_exists(
     from: &std::path::Path,
     to: &std::path::Path,
     fsync: bool,
 ) -> io::Result<()> {
-    std::fs::hard_link(from, to)?;
-    std::fs::remove_file(from)?;
+    #[cfg(target_os = "linux")]
+    let renamed = try_renameat2_noreplace(from, to)?;
+    #[cfg(not(target_os = "linux"))]
+    let renamed = false;
+
+    if !renamed {
+        std::fs::hard_link(from, to)?;
+        std::fs::remove_file(from)?;
+    }
     if fsync {
         fsync_parent_dir(to)?;
         // A cross-directory move also removes an entry from the source directory.
@@ -943,6 +949,42 @@ fn rename_if_not_exists(
         }
     }
     Ok(())
+}
+
+/// Atomically moves `from` to `to`, failing if `to` already exists.
+///
+/// This is an implementation detail of [`rename_if_not_exists`], which should be used instead as
+/// this does not fsync.
+///
+/// Returns `Ok(false)`, without having renamed anything, if this is not supported by the kernel or
+/// the filesystem.
+#[cfg(target_os = "linux")]
+fn try_renameat2_noreplace(from: &std::path::Path, to: &std::path::Path) -> io::Result<bool> {
+    use nix::{NixPath, errno::Errno, libc};
+
+    // Invoke the syscall directly as the glibc wrapper requires glibc 2.28
+    let ret = from.with_nix_path(|from| {
+        to.with_nix_path(|to| {
+            // SAFETY: both paths are valid NUL-terminated strings that outlive the call
+            unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    libc::AT_FDCWD,
+                    from.as_ptr(),
+                    libc::AT_FDCWD,
+                    to.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            }
+        })
+    })??;
+
+    match Errno::result(ret) {
+        Ok(_) => Ok(true),
+        // ENOSYS: not supported by the kernel, EINVAL: not supported by the filesystem
+        Err(Errno::ENOSYS | Errno::EINVAL) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Hard-links `original` to `link`, then — when `fsync` is enabled — fsyncs `link`'s parent
@@ -1697,6 +1739,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read, data);
+    }
+
+    #[test]
+    fn test_rename_if_not_exists() {
+        let root = TempDir::new().unwrap();
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+
+        // Existing destination, including the source itself, leaves both files intact
+        for dest in [&a, &b] {
+            let err = rename_if_not_exists(&a, dest, false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err:?}");
+        }
+        assert_eq!(fs::read(&a).unwrap(), b"a");
+        assert_eq!(fs::read(&b).unwrap(), b"b");
+
+        // Missing source, and missing destination directory
+        for (from, to) in [("missing", "c"), ("a", "dir/a")] {
+            let (from, to) = (root.path().join(from), root.path().join(to));
+            let err = rename_if_not_exists(&from, &to, false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::NotFound, "{err:?}");
+        }
+
+        fs::remove_file(&b).unwrap();
+        rename_if_not_exists(&a, &b, false).unwrap();
+        assert!(!a.exists());
+        assert_eq!(fs::read(&b).unwrap(), b"a");
+
+        // Verify the above wasn't using the fallback
+        #[cfg(target_os = "linux")]
+        assert!(try_renameat2_noreplace(&b, &a).unwrap());
     }
 
     #[tokio::test]
