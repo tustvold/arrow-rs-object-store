@@ -949,7 +949,10 @@ impl MicrosoftAzureBuilder {
         self
     }
 
-    /// Set a trusted proxy CA certificate
+    /// Set a CA certificate to trust as a root certificate when using a proxy
+    ///
+    /// This is not limited to the connection to the proxy itself, see
+    /// [`ClientOptions::with_proxy_ca_certificate`]
     pub fn with_proxy_ca_certificate(mut self, proxy_ca_certificate: impl Into<String>) -> Self {
         self.client_options = self
             .client_options

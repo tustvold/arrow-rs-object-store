@@ -181,7 +181,10 @@ pub enum ClientConfigKey {
     /// Supported keys:
     /// - `proxy_url`
     ProxyUrl,
-    /// PEM-formatted CA certificate for proxy connections
+    /// PEM-formatted CA certificate to trust as a root certificate when using a proxy
+    ///
+    /// This is not limited to the connection to the proxy itself, see
+    /// [`ClientOptions::with_proxy_ca_certificate`]
     ///
     /// Supported keys:
     /// - `proxy_ca_certificate`
@@ -649,7 +652,19 @@ impl ClientOptions {
         self
     }
 
-    /// Set a trusted proxy CA certificate
+    /// Set a PEM-formatted CA certificate to trust when using a proxy
+    ///
+    /// This may be required if the proxy performs TLS interception, i.e. it presents
+    /// certificates for the destination servers signed by its own CA, or if the proxy
+    /// itself is accessed over HTTPS using a certificate that isn't otherwise trusted.
+    ///
+    /// The certificate is added as a root certificate for the entire client, in the same
+    /// way as [`Self::with_root_certificate`]. It is therefore trusted for **all** TLS
+    /// connections made by the client, including those to the destination server, and
+    /// not only for the connection to the proxy. It is trusted in addition to any other
+    /// configured certificates, even if [`Self::with_no_system_certificates`] is set.
+    ///
+    /// This has no effect unless a proxy is configured using [`Self::with_proxy_url`].
     pub fn with_proxy_ca_certificate(mut self, proxy_ca_certificate: impl Into<String>) -> Self {
         self.proxy_ca_certificate = Some(proxy_ca_certificate.into());
         self
